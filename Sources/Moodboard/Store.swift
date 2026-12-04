@@ -127,7 +127,9 @@ final class Store: ObservableObject {
         // Repara en el acto documentos inflados por duplicación (versión vieja del sync): colapsa las
         // piezas con id repetido. Se persiste más abajo para no rehacerlo en cada arranque y para que
         // la versión limpia acabe subiendo al servidor.
-        let healedDuplicates = loadedFromDisk && library.dedupeItems()
+        let deduped = loadedFromDisk && library.dedupeItems()
+        let sanitized = loadedFromDisk && library.sanitizeStructure()
+        let healedDuplicates = deduped || sanitized
         let existing = Set(library.boards.map(\.id))
         library.openBoardIDs = library.openBoardIDs.filter(existing.contains)
         if let active = library.activeBoardID, !existing.contains(active) { library.activeBoardID = nil }

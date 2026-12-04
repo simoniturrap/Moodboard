@@ -454,6 +454,7 @@ extension Library {
         // Red de seguridad: colapsa piezas con id repetido (corrupción heredada). Los tableros que
         // sólo están en un lado no pasan por `mergeBoards`, así que podrían llegar con duplicados.
         _ = result.dedupeItems()
+        _ = result.sanitizeStructure()
         // Conserva sólo las lápidas de tableros que sigan muertos (poda las de los revividos).
         let liveBoardTombs = boardTombs.filter { idStr, _ in
             guard let id = UUID(uuidString: idStr) else { return false }
@@ -564,6 +565,38 @@ extension Library {
                     changed = true
                 }
             }
+        }
+        return changed
+    }
+
+    /// Repara la corrupción estructural de carpetas que puede dejar una fusión de sync al duplicar:
+    /// un tablero con `parentID` apuntando **a sí mismo** y/o un tile-carpeta (`kind == .board`) cuyo
+    /// `childBoardID` es **su propio tablero** (bucle). Ese bucle hace que la carpeta "se buguee al abrir"
+    /// (se abre a sí misma sin fin). Quita los tiles auto-referentes y recalcula el `parentID` a partir
+    /// del tile que de verdad apunta al tablero (o `nil` si ninguno). Devuelve `true` si cambió algo.
+    @discardableResult
+    mutating func sanitizeStructure() -> Bool {
+        var changed = false
+        // Quita tiles-carpeta que apuntan a su propio tablero.
+        for i in boards.indices {
+            let own = boards[i].id
+            let kept = boards[i].items.filter { !($0.kind == .board && $0.childBoardID == own) }
+            if kept.count != boards[i].items.count {
+                boards[i].items = kept
+                changed = true
+            }
+        }
+        // El padre real de un tablero es el que contiene un tile apuntándolo. Corrige los `parentID`
+        // auto-referentes (y de paso cualquiera que ya no cuadre con el grafo de tiles).
+        var parentOf: [UUID: UUID] = [:]
+        for board in boards {
+            for item in board.items where item.kind == .board {
+                if let child = item.childBoardID { parentOf[child] = board.id }
+            }
+        }
+        for i in boards.indices where boards[i].parentID == boards[i].id {
+            boards[i].parentID = parentOf[boards[i].id]
+            changed = true
         }
         return changed
     }
