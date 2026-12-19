@@ -11,8 +11,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-SHORT_VERSION="${SHORT_VERSION:-1.5.10}"
-BUILD_VERSION="${BUILD_VERSION:-17}"
+SHORT_VERSION="${SHORT_VERSION:-1.5.11}"
+BUILD_VERSION="${BUILD_VERSION:-18}"
 TAG="v${SHORT_VERSION}"
 REPO="simoniturrap/Moodboard"
 ZIP="Moodboard-${SHORT_VERSION}.zip"

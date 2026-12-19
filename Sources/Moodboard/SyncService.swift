@@ -22,6 +22,8 @@ final class SyncService: ObservableObject {
             case .error(let m): return "Error: \(m)"
             }
         }
+
+        var isError: Bool { if case .error = self { true } else { false } }
     }
 
     /// Estado de subida de una imagen al servidor, para confirmarlo en la vista.
@@ -34,6 +36,8 @@ final class SyncService: ObservableObject {
     static let storageCap: Int64 = 9_500_000_000
 
     @Published private(set) var status: Status = .disabled
+    /// Hay un WebSocket abierto con el servidor: los cambios de otros equipos llegan al instante.
+    @Published private(set) var isLive = false
     /// Hay una sesión iniciada en este equipo (hay token guardado). Lo observa la pantalla de entrada.
     @Published private(set) var loggedIn: Bool = !SyncConfig.token.isEmpty
     /// Cambia cada vez que llega una imagen nueva, para que las vistas que la esperaban se redibujen.
@@ -53,6 +57,13 @@ final class SyncService: ObservableObject {
     var applyRemoteLibrary: ((Library) -> Void)?
     /// Store instala esto para redibujar cuando llega una imagen nueva del servidor.
     var onMediaArrived: (() -> Void)?
+    /// Store instala esto: el servidor avisó por el WebSocket de que hay una revisión (puede ser nueva).
+    var onRemoteRevision: ((Int) -> Void)?
+
+    /// Conexión en vivo (WebSocket a `/live`) y su mantenimiento.
+    private var liveSocket: URLSessionWebSocketTask?
+    private var liveTask: Task<Void, Never>?
+    private var liveGeneration = 0
 
     private var pushTask: Task<Void, Never>?
     /// Reintento de una subida que falló por red; se reprograma solo hasta que logre salir.
@@ -104,6 +115,7 @@ final class SyncService: ObservableObject {
             SyncConfig.token = token
             loggedIn = true
             refreshEnabledState()
+            startLive()
             return nil
         } catch {
             return "No se pudo conectar: \(error.localizedDescription)"
@@ -139,6 +151,7 @@ final class SyncService: ObservableObject {
     func signOut() {
         SyncConfig.token = ""
         loggedIn = false
+        stopLive()
         refreshEnabledState()
     }
 
@@ -230,7 +243,10 @@ final class SyncService: ObservableObject {
             case 409:
                 handleConflict(data, local: library)
             default:
-                status = .error("HTTP \(code)")
+                // Mostrar lo que dijo el servidor (antes sólo "HTTP 500", que no explicaba nada).
+                let detail = String(data: data.prefix(160), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                status = .error(detail.isEmpty ? "HTTP \(code)" : "HTTP \(code) · \(detail)")
                 scheduleRetry(library)
             }
         } catch {
@@ -266,8 +282,12 @@ final class SyncService: ObservableObject {
         SyncConfig.knownRevision = remote.revision
 
         guard conflictRetries < maxConflictRetries else {
+            // Varios conflictos seguidos (otro equipo guardando a la vez): no nos rendimos, porque
+            // entonces estos cambios se quedarían sin subir hasta la próxima edición. Reintentamos
+            // la unión con la revisión ya corregida un poco más tarde.
             conflictRetries = 0
-            status = .error("Conflicto de sincronización")
+            status = .error("Conflicto de sincronización; reintentando")
+            scheduleRetry(Self.decode(remote.json).map { local.merged(with: $0) } ?? local)
             return
         }
         conflictRetries += 1
@@ -307,6 +327,81 @@ final class SyncService: ObservableObject {
         } catch {
             status = .error(error.localizedDescription)
             return nil
+        }
+    }
+
+    // MARK: - Tiempo real (WebSocket)
+
+    /// Abre (o reabre) la conexión en vivo. El servidor manda `{type:"revision", revision}` al conectar
+    /// y cada vez que alguien guarda; Store decide si bajar. Si se corta, reconecta solo con espera
+    /// creciente; mientras tanto el sondeo de Store sigue cubriendo.
+    func startLive() {
+        stopLive()
+        guard SyncConfig.isConfigured else { return }
+        liveGeneration &+= 1
+        let generation = liveGeneration
+        liveTask = Task { [weak self] in
+            var backoff = 1.0
+            while !Task.isCancelled {
+                guard let self, generation == self.liveGeneration else { return }
+                let connectedAt = Date()
+                await self.runLiveConnection()
+                guard !Task.isCancelled, generation == self.liveGeneration else { return }
+                // Si la conexión duró, el corte fue puntual: reconecta rápido. Si no, espera más.
+                backoff = Date().timeIntervalSince(connectedAt) > 30 ? 1 : min(backoff * 2, 60)
+                try? await Task.sleep(for: .seconds(backoff))
+            }
+        }
+    }
+
+    func stopLive() {
+        liveGeneration &+= 1
+        liveTask?.cancel()
+        liveTask = nil
+        liveSocket?.cancel(with: .goingAway, reason: nil)
+        liveSocket = nil
+        isLive = false
+    }
+
+    private struct LiveMessage: Decodable { let type: String; let revision: Int? }
+
+    /// Una conexión: recibe mensajes hasta que se corte. Manda "ping" cada 25 s para que ningún
+    /// intermediario la cierre por inactividad (el servidor contesta "pong" sin despertar).
+    private func runLiveConnection() async {
+        guard var req = makeRequest("/live") else { return }
+        req.url = req.url.flatMap { url in
+            var c = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            c?.scheme = url.scheme == "http" ? "ws" : "wss"
+            return c?.url
+        }
+        let socket = URLSession.shared.webSocketTask(with: req)
+        liveSocket = socket
+        socket.resume()
+        let pinger = Task { [weak socket] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(25))
+                guard let socket, !Task.isCancelled else { return }
+                try? await socket.send(.string("ping"))
+            }
+        }
+        defer {
+            pinger.cancel()
+            socket.cancel(with: .goingAway, reason: nil)
+            if liveSocket === socket { liveSocket = nil; isLive = false }
+        }
+        while !Task.isCancelled {
+            guard let message = try? await socket.receive() else { return }
+            isLive = true
+            let data: Data?
+            switch message {
+            case .string(let text): data = text.data(using: .utf8)
+            case .data(let d): data = d
+            @unknown default: data = nil
+            }
+            if let data, let msg = try? JSONDecoder().decode(LiveMessage.self, from: data),
+               msg.type == "revision", let revision = msg.revision {
+                onRemoteRevision?(revision)
+            }
         }
     }
 

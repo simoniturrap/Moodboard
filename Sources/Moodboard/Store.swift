@@ -67,7 +67,9 @@ final class Store: ObservableObject {
 
     /// Sondeo periódico del servidor para ver cambios de otro equipo sin tener que reactivar la ventana
     /// (sincronización casi en vivo).
+    /// Sondeo de respaldo: rápido si no hay conexión en vivo; espaciado si el WebSocket ya avisa.
     private let pollInterval = 15.0
+    private let livePollInterval = 120.0
     private var pollTask: Task<Void, Never>?
 
     /// Instancia viva del Store, para que el delegado de la app pueda vaciar lo pendiente al cerrar.
@@ -146,6 +148,15 @@ final class Store: ObservableObject {
         Task { await bootstrapSync() }
         registerLifecycleObservers()
         Store.current = self
+        // Tiempo real: el servidor avisa por WebSocket de cada revisión nueva.
+        sync.onRemoteRevision = { [weak self] revision in
+            guard revision != SyncConfig.knownRevision else { return }
+            Task { @MainActor in
+                await self?.refreshFromServer()
+                await self?.refreshInbox()
+            }
+        }
+        sync.startLive()
         startPolling()
         // Guarda ya el documento reparado (y lo encola para subir), para no rehacer la limpieza en
         // cada arranque y para sanear también la copia del servidor.
@@ -178,6 +189,7 @@ final class Store: ObservableObject {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
+                self?.sync.startLive()   // el socket no sobrevive al reposo: reconecta ya
                 await self?.refreshFromServer()
                 await self?.refreshInbox()
             }
@@ -193,7 +205,8 @@ final class Store: ObservableObject {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(self?.pollInterval ?? 15))
+                let interval = (self?.sync.isLive ?? false) ? (self?.livePollInterval ?? 120) : (self?.pollInterval ?? 15)
+                try? await Task.sleep(for: .seconds(interval))
                 guard !Task.isCancelled else { return }
                 await self?.pollForChanges()
             }

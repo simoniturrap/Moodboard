@@ -61,7 +61,9 @@ struct SyncSettingsSheet: View {
 
             HStack(spacing: 10) {
                 Circle().fill(statusColor).frame(width: 8, height: 8)
-                Text(sync.status.label).font(.callout).foregroundStyle(.secondary)
+                Text(sync.status.label + (sync.isLive ? " · en vivo" : ""))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 if !loggedIn {
                     Button("Iniciar sesión", action: signIn)

@@ -10,9 +10,13 @@
  *
  *   GET    /library            -> { revision, json }  | 404 si aún no hay nada
  *   GET    /revision           -> { revision }  (sondeo barato: 0 si aún no hay nada)
+ *   GET    /live               -> WebSocket: el servidor avisa { type: "revision", revision }
+ *                                 cada vez que alguien guarda la biblioteca (tiempo real).
  *   PUT    /library            <- { baseRevision, json }
  *                                 200 { revision } si baseRevision coincide (o primer push)
  *                                 409 { revision, json } si hay una versión más nueva
+ *                                 El documento vive en R2 (`_library/rev-N.json`), no en D1: D1
+ *                                 limita una fila a 2 MB y las notas con imágenes lo superan.
  *   HEAD   /media/:name        -> 200 | 404
  *   GET    /media/:name        -> bytes de la imagen | 404
  *   PUT    /media/:name        <- bytes de la imagen (idempotente)
@@ -37,10 +41,13 @@
  *   GET    /s/:token/media/:n  -> bytes de una imagen referenciada por el tablero
  */
 
+import { DurableObject } from "cloudflare:workers";
+
 export interface Env {
   DB: D1Database;
   MEDIA: R2Bucket;
   SYNC_TOKEN: string;
+  LIVE: DurableObjectNamespace<LiveHub>;
 }
 
 const LIBRARY_ID = "default";
@@ -143,7 +150,7 @@ function safeMediaName(name: string): string | null {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const segments = url.pathname.split("/").filter(Boolean);
     const method = request.method.toUpperCase();
@@ -186,7 +193,18 @@ export default {
       // ---- /library ----------------------------------------------------
       if (segments.length === 1 && segments[0] === "library") {
         if (method === "GET") return getLibrary(env);
-        if (method === "PUT") return putLibrary(request, env);
+        if (method === "PUT") return putLibrary(request, env, ctx);
+      }
+
+      // ---- /live : WebSocket de avisos en tiempo real ------------------
+      if (segments.length === 1 && segments[0] === "live" && method === "GET") {
+        if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+          return text("Expected WebSocket", 426);
+        }
+        const revision = await currentRevision(env);
+        const headers = new Headers(request.headers);
+        headers.set("x-revision", String(revision));
+        return liveHub(env).fetch(new Request(request, { headers }));
       }
 
       // ---- /revision : sólo el número de revisión (sondeo barato) ------
@@ -243,21 +261,62 @@ export default {
 // library
 // ---------------------------------------------------------------------------
 
-async function getLibrary(env: Env): Promise<Response> {
+/** Prefijo en R2 del documento. Lleva "/", así que nunca choca con un nombre de media (UUID.ext,
+ *  que `safeMediaName` valida sin barras) y `listMedia` lo excluye. */
+const LIBRARY_PREFIX = "_library/";
+/** Marca en la columna `json` de D1 que indica que el documento está en R2 bajo esa clave. */
+const R2_MARKER = "@r2:";
+/** Revisiones anteriores que se conservan en R2 como historial de respaldo. */
+const KEEP_REVISIONS = 30;
+
+const libraryKey = (revision: number) => `${LIBRARY_PREFIX}rev-${String(revision).padStart(10, "0")}.json`;
+
+/** Lee la biblioteca actual (de R2, o de D1 si es una fila antigua guardada en línea). */
+async function readLibrary(env: Env): Promise<{ revision: number; json: string } | null> {
   const row = await env.DB.prepare("SELECT revision, json FROM library WHERE id = ?")
     .bind(LIBRARY_ID)
     .first<{ revision: number; json: string }>();
-  if (!row) return text("No library yet", 404);
-  return json({ revision: row.revision, json: row.json });
+  if (!row) return null;
+  if (!row.json.startsWith(R2_MARKER)) return row;
+  const obj = await env.MEDIA.get(row.json.slice(R2_MARKER.length));
+  if (!obj) throw new Error(`Falta en R2 el documento de la revisión ${row.revision}`);
+  return { revision: row.revision, json: await obj.text() };
+}
+
+async function currentRevision(env: Env): Promise<number> {
+  const row = await env.DB.prepare("SELECT revision FROM library WHERE id = ?")
+    .bind(LIBRARY_ID)
+    .first<{ revision: number }>();
+  return row?.revision ?? 0;
+}
+
+async function getLibrary(env: Env): Promise<Response> {
+  const lib = await readLibrary(env);
+  if (!lib) return text("No library yet", 404);
+  return json(lib);
 }
 
 /** Sólo la revisión actual (0 si aún no hay documento). Sondeo barato para la sincronización en vivo:
  *  el cliente la compara con la que conoce y sólo baja el documento entero si cambió. */
 async function getRevision(env: Env): Promise<Response> {
-  const row = await env.DB.prepare("SELECT revision FROM library WHERE id = ?")
-    .bind(LIBRARY_ID)
-    .first<{ revision: number }>();
-  return json({ revision: row?.revision ?? 0 });
+  return json({ revision: await currentRevision(env) });
+}
+
+const liveHub = (env: Env) => env.LIVE.get(env.LIVE.idFromName(LIBRARY_ID));
+
+/** Borra de R2 las revisiones más viejas que las últimas `KEEP_REVISIONS`. */
+async function pruneLibraryHistory(env: Env, latest: number): Promise<void> {
+  if (latest <= KEEP_REVISIONS) return;
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await env.MEDIA.list({ prefix: LIBRARY_PREFIX, cursor, limit: 1000 });
+    for (const obj of page.objects) keys.push(obj.key);
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  const cutoff = libraryKey(latest - KEEP_REVISIONS);
+  const old = keys.filter((k) => k < cutoff);
+  for (let i = 0; i < old.length; i += 1000) await env.MEDIA.delete(old.slice(i, i + 1000));
 }
 
 type WithId = { id?: string; modifiedAt?: number };
@@ -310,32 +369,56 @@ function dedupeLibraryJSON(jsonStr: string): string {
   return changed ? JSON.stringify(lib) : jsonStr;
 }
 
-async function putLibrary(request: Request, env: Env): Promise<Response> {
-  const body = (await request.json()) as { baseRevision?: number; json?: string };
+async function putLibrary(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  let body: { baseRevision?: number; json?: string };
+  try {
+    body = (await request.json()) as { baseRevision?: number; json?: string };
+  } catch {
+    return text("El cuerpo no es JSON válido", 400);
+  }
   if (typeof body.json !== "string") return text("Missing json", 400);
   body.json = dedupeLibraryJSON(body.json);
 
-  const current = await env.DB.prepare("SELECT revision FROM library WHERE id = ?")
-    .bind(LIBRARY_ID)
-    .first<{ revision: number }>();
-  const currentRevision = current?.revision ?? 0;
+  const currentRev = await currentRevision(env);
 
   // Control optimista: el cliente debe basarse en la revisión que conoce.
-  if ((body.baseRevision ?? 0) !== currentRevision) {
+  if ((body.baseRevision ?? 0) !== currentRev) {
     const latest = await getLibrary(env);
     return new Response(await latest.text(), { status: 409, headers: latest.headers });
   }
 
-  const nextRevision = currentRevision + 1;
+  const nextRevision = currentRev + 1;
   const now = new Date().toISOString();
+  const key = libraryKey(nextRevision);
 
-  await env.DB.prepare(
-    "INSERT INTO library (id, revision, json, updated_at) VALUES (?1, ?2, ?3, ?4) " +
-      "ON CONFLICT(id) DO UPDATE SET revision = ?2, json = ?3, updated_at = ?4",
-  )
-    .bind(LIBRARY_ID, nextRevision, body.json, now)
-    .run();
+  // 1) El documento va a R2 con una clave por revisión (no pisa la vigente).
+  await env.MEDIA.put(key, body.json, {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+    customMetadata: { revision: String(nextRevision), savedAt: now },
+  });
 
+  // 2) D1 apunta a la nueva revisión sólo si nadie se adelantó (compare-and-swap).
+  const pointer = R2_MARKER + key;
+  const result = currentRev === 0
+    ? await env.DB.prepare(
+        "INSERT INTO library (id, revision, json, updated_at) VALUES (?1, ?2, ?3, ?4) " +
+          "ON CONFLICT(id) DO NOTHING",
+      ).bind(LIBRARY_ID, nextRevision, pointer, now).run()
+    : await env.DB.prepare(
+        "UPDATE library SET revision = ?2, json = ?3, updated_at = ?4 WHERE id = ?1 AND revision = ?5",
+      ).bind(LIBRARY_ID, nextRevision, pointer, now, currentRev).run();
+
+  if (!result.meta.changes) {
+    // Otro equipo guardó entre medio: descartamos nuestra copia y respondemos conflicto.
+    ctx.waitUntil(env.MEDIA.delete(key));
+    const latest = await getLibrary(env);
+    return new Response(await latest.text(), { status: 409, headers: latest.headers });
+  }
+
+  ctx.waitUntil(Promise.all([
+    liveHub(env).broadcast(nextRevision).catch(() => {}),
+    pruneLibraryHistory(env, nextRevision).catch(() => {}),
+  ]));
   return json({ revision: nextRevision });
 }
 
@@ -375,7 +458,7 @@ async function listMedia(env: Env): Promise<Response> {
   let cursor: string | undefined;
   do {
     const page = await env.MEDIA.list({ cursor, limit: 1000 });
-    for (const obj of page.objects) keys.push(obj.key);
+    for (const obj of page.objects) if (!obj.key.startsWith(LIBRARY_PREFIX)) keys.push(obj.key);
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return json({ keys });
@@ -501,9 +584,7 @@ async function resolveSharedBoard(env: Env, token: string): Promise<SharedBoard 
     .bind(token)
     .first<{ board_id: string }>();
   if (!share) return null;
-  const row = await env.DB.prepare("SELECT json FROM library WHERE id = ?")
-    .bind(LIBRARY_ID)
-    .first<{ json: string }>();
+  const row = await readLibrary(env);
   if (!row) return null;
   const library = JSON.parse(row.json) as { boards?: SharedBoard[] & { id?: string }[] };
   const board = (library.boards ?? []).find((b) => (b as { id?: string }).id === share.board_id);
@@ -986,3 +1067,40 @@ __FONTS__
 </script>
 </body>
 </html>`;
+
+// ---------------------------------------------------------------------------
+// tiempo real: un Durable Object por biblioteca reparte los avisos de revisión
+// ---------------------------------------------------------------------------
+
+/** Mantiene los WebSocket de los equipos conectados y les avisa de cada revisión nueva. Usa la API
+ *  de hibernación: mientras no hay avisos, el objeto duerme y no consume. El "ping" de mantenimiento
+ *  lo contesta el runtime sin despertarlo. */
+export class LiveHub extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server);
+    // Al conectar le contamos la revisión vigente, para que se ponga al día si se perdió algo.
+    const revision = Number(request.headers.get("x-revision") ?? "0");
+    server.send(JSON.stringify({ type: "revision", revision }));
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async broadcast(revision: number): Promise<void> {
+    const msg = JSON.stringify({ type: "revision", revision });
+    for (const ws of this.ctx.getWebSockets()) {
+      try { ws.send(msg); } catch { /* socket ya cerrado */ }
+    }
+  }
+
+  async webSocketMessage(): Promise<void> { /* el cliente no manda nada más que "ping" */ }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    try { ws.close(code, reason); } catch { /* ya cerrado */ }
+  }
+}

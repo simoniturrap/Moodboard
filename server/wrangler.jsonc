@@ -18,6 +18,12 @@
     }
   ],
 
+  // Tiempo real: un Durable Object reparte por WebSocket los avisos de revisión nueva.
+  "durable_objects": {
+    "bindings": [{ "name": "LIVE", "class_name": "LiveHub" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LiveHub"] }],
+
   "r2_buckets": [
     {
       "binding": "MEDIA",

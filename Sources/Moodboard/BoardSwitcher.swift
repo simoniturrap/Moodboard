@@ -175,10 +175,13 @@ struct TabsToolbarItem: ToolbarContent {
                 BoardTabs(availableWidth: width)
             }
             .sharedBackgroundVisibility(.hidden)
+            ToolbarItem(placement: .navigation) { SyncErrorBadge() }
+                .sharedBackgroundVisibility(.hidden)
         } else {
             ToolbarItem(placement: .navigation) {
                 BoardTabs(availableWidth: width)
             }
+            ToolbarItem(placement: .navigation) { SyncErrorBadge() }
         }
     }
 }
@@ -339,6 +342,37 @@ private struct BoardTab: View {
             Button("Cerrar") { store.closeTab(board.id) }
             Divider()
             Button("Eliminar", role: .destructive) { store.deleteBoard(board.id) }
+        }
+    }
+}
+
+/// Aviso en la barra cuando la sincronización lleva un rato fallando. Antes el error sólo se veía
+/// dentro de los ajustes, y un equipo podía pasar días sin subir nada sin que nadie lo notara.
+/// Aparece tras 20 s seguidos de error (no parpadea por cortes de red puntuales).
+struct SyncErrorBadge: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject private var sync = SyncService.shared
+    @State private var visible = false
+    @State private var pending: Task<Void, Never>?
+
+    var body: some View {
+        Group {
+            if visible {
+                Button { store.isShowingSync = true } label: {
+                    Image(systemName: "exclamationmark.icloud.fill")
+                        .foregroundStyle(.red)
+                }
+                .buttonStyle(.borderless)
+                .help("La sincronización está fallando: \(sync.status.label)")
+            }
+        }
+        .onChange(of: sync.status.isError, initial: true) { _, isError in
+            pending?.cancel()
+            if !isError { visible = false; return }
+            pending = Task {
+                try? await Task.sleep(for: .seconds(20))
+                if !Task.isCancelled, sync.status.isError { visible = true }
+            }
         }
     }
 }
